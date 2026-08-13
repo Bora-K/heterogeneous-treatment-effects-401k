@@ -1,0 +1,244 @@
+---
+title: "Causal Effect of 401(k) Eligibility on Net Financial Assets"
+subtitle: "Causal Machine Learning — Project Report 2025-2026"
+author:
+  - "Busra Karaali Kurtoglu"
+  - "Halil Bora Karaaslan"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    latex_engine: pdflatex
+    number_sections: true
+    fig_caption: true
+    fig_width: 7
+    fig_height: 4
+    extra_dependencies: ["booktabs", "float"]
+geometry: margin=2.5cm
+fontsize: 11pt
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center"
+)
+library(ggplot2)
+library(dplyr)
+library(patchwork)
+library(mgcv)
+library(scales)
+
+load("results/results.RData")
+ate_aipw    <- ate[1]
+ate_se      <- ate[2]
+ate_lo      <- round(ate_aipw - 1.96 * ate_se)
+ate_hi      <- round(ate_aipw + 1.96 * ate_se)
+sigma2_fmt  <- round(sigma2_hat)
+p_fmt       <- round(p_val, 3)
+vi_inc  <- round(vi_df$importance[vi_df$variable == "inc"]  * 100, 1)
+vi_age  <- round(vi_df$importance[vi_df$variable == "age"]  * 100, 1)
+vi_educ <- round(vi_df$importance[vi_df$variable == "educ"] * 100, 1)
+```
+
+# Introduction
+
+We estimate the causal effect of 401(k) eligibility on net financial assets
+using 9,915 household observations (`pension` dataset, `hdm` package).
+Eligibility is treated as conditionally exchangeable given income, since
+employment decisions at the time were driven by income rather than plan
+availability. All analyses use debiased machine learning with 5-fold
+cross-fitting and report estimates with 95% confidence intervals.
+
+
+# Task 1: Heterogeneous Effects via Causal Forest
+
+A causal forest (`grf`, 2000 trees, honest splitting) was fitted using nine
+pre-treatment covariates: age, income, family size, education, married,
+two-earner status, defined-benefit pension, IRA participation, and home
+ownership. The AIPW estimate is \$`r round(ate_aipw)`
+(95% CI: \$`r ate_lo`--\$`r ate_hi`).
+Eligibility raises net financial assets by approximately
+\$`r round(ate_aipw)` on average,
+a statistically significant and economically meaningful effect. Income is the
+strongest predictor of individual effect size (variable importance `r vi_inc`%),
+followed by age (`r vi_age`%) and education (`r vi_educ`%).
+
+```{r fig_vi, fig.cap="Variable importance from causal forest (mean decrease in splitting criterion).", fig.height=2.4, out.width="70%"}
+ggplot(vi_df, aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "#2C7BB6", alpha = 0.85) +
+  coord_flip() +
+  labs(x = NULL, y = "Variable importance") +
+  theme_minimal(base_size = 10)
+```
+
+```{r fig1, fig.cap="Left: distribution of CATE estimates (dashed line = AIPW ATE). Right: CATE vs. income with loess smooth and 95\\% band.", fig.height=3.5, out.width="100%"}
+library(hdm); data(pension)
+
+df_plot <- data.frame(cate = cate, income = pension$inc)
+
+p1 <- ggplot(df_plot, aes(x = cate)) +
+  geom_histogram(bins = 60, fill = "#2C7BB6", color = "white", alpha = 0.85) +
+  geom_vline(xintercept = ate_aipw, linetype = "dashed",
+             color = "firebrick", linewidth = 0.8) +
+  annotate("text", x = ate_aipw + 3000, y = Inf, vjust = 1.8,
+           label = paste0("ATE = $", format(round(ate_aipw), big.mark = ",")),
+           color = "firebrick", size = 3) +
+  labs(x = "Estimated CATE (USD)", y = "Count") +
+  theme_minimal(base_size = 10)
+
+p2 <- ggplot(df_plot, aes(x = income / 1000, y = cate)) +
+  geom_point(alpha = 0.12, size = 0.6, color = "#2C7BB6") +
+  geom_smooth(method = "loess", span = 0.4, color = "firebrick",
+              linewidth = 0.9, se = TRUE, fill = "firebrick", alpha = 0.15) +
+  labs(x = "Income (thousands USD)", y = "CATE (USD)") +
+  theme_minimal(base_size = 10)
+
+p1 + p2
+```
+
+## Does conditioning on additional covariates introduce bias? {-}
+
+No. All nine covariates are pre-treatment: they affect both eligibility
+(through employer type) and net assets (through savings capacity), but are
+not caused by eligibility and do not lie on the path from eligibility to
+assets ($L \to A \to Y$, $L \to Y$). Conditioning on them closes backdoor
+paths without opening new ones, since no collider is conditioned on and no
+mediator is adjusted for. In practice this also reduces outcome variance and
+improves precision.
+
+## Quality checks {-}
+
+```{r quality_checks}
+cate_sd  <- round(sd(cate), 0)
+cate_min <- round(min(cate), 0)
+cate_max <- round(max(cate), 0)
+```
+
+Propensity scores were bounded well away from 0 and 1, IPW weights showed
+no extreme values, and no single observation dominated the EIF distribution.
+CATE estimates range from \$`r format(cate_min, big.mark=",")` to
+\$`r format(cate_max, big.mark=",")` (SD = \$`r format(cate_sd, big.mark=",")`).
+
+
+# Task 2: Subgroup Average Treatment Effects
+
+Households were split into four quartiles based on CATE predictions; the ATE
+in each subgroup was estimated using the forest's built-in AIPW scores.
+
+```{r tab2, results='asis'}
+tab <- df_q[, c("quartile", "n", "ate", "ci_low", "ci_high")]
+tab$ate     <- paste0("$", format(round(tab$ate),     big.mark = ","))
+tab$ci_low  <- paste0("$", format(round(tab$ci_low),  big.mark = ","))
+tab$ci_high <- paste0("$", format(round(tab$ci_high), big.mark = ","))
+names(tab)  <- c("Quartile", "$n$", "ATE", "95\\% CI lower", "95\\% CI upper")
+knitr::kable(tab, booktabs = TRUE, escape = FALSE, align = "lrrrr",
+  caption = "ATE of 401(k) eligibility on net financial assets by CATE quartile.")
+```
+
+```{r fig2, fig.cap="ATE by CATE quartile with 95\\% confidence intervals.", fig.height=2.6, out.width="65%"}
+ggplot(df_q, aes(x = factor(quartile), y = ate, ymin = ci_low, ymax = ci_high)) +
+  geom_col(fill = "#2C7BB6", alpha = 0.85, width = 0.55) +
+  geom_errorbar(width = 0.2, color = "grey30") +
+  labs(x = "CATE Quartile", y = "ATE (USD)") +
+  scale_y_continuous(labels = comma) +
+  theme_minimal(base_size = 10)
+```
+
+All four subgroups show positive significant effects, increasing from Q1
+(\$`r round(df_q$ate[1])`) to Q4 (\$`r round(df_q$ate[4])`). The wider CI for Q4 reflects weaker overlap
+among high-income households. The monotone pattern suggests a meaningful
+ordering by the forest, but should be read as suggestive rather than
+confirmatory given the result of Task 3.
+
+
+# Task 3: Testing for Effect Heterogeneity
+
+We estimated $\sigma^2 = \text{Var}(E(Y^1 - Y^0 \mid L))$ using the
+efficient influence function (EIF) from the project. The EIF adds a
+doubly-robust correction to the naive CATE variance to remove upward bias
+from estimation noise.
+
+```{r tab3, results='asis'}
+tab3 <- data.frame(
+  Component = c("Debiased $\\hat\\sigma^2$", "Standard error", "95\\% CI",
+                "$p$-value"),
+  Value = c(
+    paste0(format(round(sigma2_hat), big.mark = ","), " USD$^2$"),
+    paste0(format(round(se_sigma2),  big.mark = ","), " USD$^2$"),
+    paste0("[", format(round(ci_low), big.mark = ","), ", ",
+               format(round(ci_high), big.mark = ","), "] USD$^2$"),
+    format(round(p_val, 3))
+  )
+)
+knitr::kable(tab3, booktabs = TRUE, escape = FALSE, col.names = c("", ""),
+  caption = "Task 3: Inference for $\\hat\\sigma^2$.")
+```
+
+The debiased estimate is $\hat\sigma^2 =$ \$`r sigma2_fmt` USD$^2$
+($p =$ `r p_fmt`), so we fail to reject $H_0{:}\ \sigma^2 = 0$. A negative
+estimate is expected when true heterogeneity is small: the EIF correction
+subtracts estimation noise from the naive CATE variance ($\approx\$54.7$M),
+and can overshoot. The outcome is highly noisy (residual SD
+$\approx\$53{,}900$), making it difficult to detect heterogeneity above
+sampling variability. The monotone quartile pattern in Task 2 should
+therefore be interpreted carefully.
+
+
+# Task 4: Effect Conditional on Income
+
+The causal forest conditions on nine variables, making it hard to visualise.
+We therefore estimated the effect as a smooth function of income only, using
+the R-learner (Nie and Wager, 2021). Nuisance parameters
+$\hat{E}(Y \mid L)$ and $\hat{P}(A=1 \mid L)$ were estimated on all nine
+covariates with 5-fold cross-fitting. The residuals
+$\tilde{Y}_i = Y_i - \hat{E}(Y_i \mid L_i)$ and
+$\tilde{A}_i = A_i - \hat{P}(A_i=1 \mid L_i)$ were computed, and a
+varying-coefficient GAM was fitted:
+$\tilde{Y}_i = \psi(\mathrm{income}_i)\cdot\tilde{A}_i + \varepsilon_i$,
+with $\psi$ as a penalised spline (REML, $k=20$).
+
+```{r fig4, fig.cap="Estimated CATE as a function of income (R-learner). Shaded band: pointwise 95\\% CI. Rug: 500 sampled income values.", fig.height=3.2}
+ggplot(df_pred_t4, aes(x = inc / 1000)) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high),
+              fill = "#2C7BB6", alpha = 0.20) +
+  geom_line(aes(y = cate), color = "#2C7BB6", linewidth = 1.2) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  geom_rug(data = data.frame(inc = pension$inc[sample(nrow(pension), 500)]),
+           aes(x = inc / 1000, y = NULL), alpha = 0.3, sides = "b",
+           length = unit(0.015, "npc")) +
+  scale_y_continuous(labels = comma) +
+  labs(x = "Annual Income (thousands USD)", y = "Estimated effect (USD)") +
+  theme_minimal(base_size = 11)
+```
+
+The estimated effect is near zero for low-income households and rises to
+approximately \$40,000 at the 98th percentile (EDF = 19.7; close to the
+maximum $k$, so the curve is exploratory). Averaging
+$\hat\psi(\mathrm{income}_i)$ over the sample gives an implied ATE of
+`r paste0("$", format(round(mean(predict(vc_gam, newdata = data.frame(inc = pension$inc, A_tilde = rep(1, nrow(pension)))))), big.mark=","))`,
+consistent with the causal forest estimate of \$7,914.
+
+The R-learner restricts the effect curve to a smooth function of income,
+estimating an income-specific summary that averages over other covariates
+within each income level. If age or education also drive heterogeneity,
+those dimensions are not shown. The causal forest makes no such restriction
+but is harder to visualise. Both approaches assume conditional exchangeability
+and positivity; neither requires a parametric outcome model.
+
+
+# References {-}
+
+Nie, X., & Wager, S. (2021). Quasi-oracle estimation of heterogeneous
+treatment effects. *Biometrika*, 108(2), 299--319.
+
+Tibshirani, J., et al. (2024). *grf: Generalized Random Forests*.
+R package version 2.3.2.
+
+Chernozhukov, V., Hansen, C., & Spindler, M. (2016). *hdm: High-dimensional
+metrics*. R package.
